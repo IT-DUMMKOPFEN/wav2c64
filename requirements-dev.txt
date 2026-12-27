@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8
+py65>=1.2
+Pillow>=10
+pyresidfp>=0.17
