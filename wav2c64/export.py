@@ -16,16 +16,17 @@ def valid_name(name):
     return bool(NAME_RE.match(name or ""))
 
 
-def player_info(sample_rate=8000):
-    """Return (sample_start, max_data_bytes) for the current player."""
-    key = int(sample_rate)
+def player_info(sample_rate=8000, method="d418"):
+    """Return (sample_start, max_data_bytes) for the player of *method*."""
+    key = (int(round(sample_rate)), method)
     if key not in _player_cache:
-        src = make_player_source("probe")
-        txt = "SAMPLE_RATE = %d\nSAMPLE_BYTES = 0\n" % key
+        src = make_player_source("probe", method=method)
+        txt = "SAMPLE_RATE = %d\nSAMPLE_BYTES = 0\n" % key[0]
         asm = Assembler({"probe.txt": txt})
         asm.assemble(src, "probe.asm")
         start = asm.sym["sample_start"]
-        _player_cache[key] = (start, C64_MEMORY_END - start)
+        tail = asm.sym.get("osc_ramp_end", asm.sym["sample_end"]) - asm.sym["sample_end"]
+        _player_cache[key] = (start, C64_MEMORY_END - start - tail)
     return _player_cache[key]
 
 
@@ -34,7 +35,7 @@ def build_project(name, result, settings, source_name="", sel=None):
     if not valid_name(name):
         raise ValueError("Invalid project name")
     asm_src = make_player_source(name, settings.machine, settings.sid,
-                                 settings.loop)
+                                 settings.loop, method=result.method)
     txt = sample_text(result, source_name, sel)
     asm = Assembler({name + ".txt": txt})
     prg, out_name, lo, hi = asm.assemble(asm_src, name + ".asm")

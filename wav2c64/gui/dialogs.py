@@ -125,8 +125,24 @@ CREDITS = [
     ("C64 colours", "“Colodore”/“Pepto” palette values by Philip “Pepto” Timmermann",
      "colour values (credit)", None, "colours only", "https://www.pepto.de/projects/colorvic/"),
     ("C64 techniques", "SID 6581/8580 detection, 8580 digi boost, NMI sample playback "
-     "– public knowledge of the C64 scene (e.g. codebase64.org)", "credit", None, "ideas only",
-     "https://codebase64.org"),
+     "– public knowledge of the C64 scene (e.g. codebase64.org, C=Hacking #20)", "credit",
+     None, "ideas only", "https://codebase64.org"),
+    ("Mahoney 8-bit method", "8-bit samples through all bits of $D418 with DC voices and "
+     "filter – Pex \u201cMahoney\u201d Tufvesson, \u201cMusik Run/Stop\u201d (2014)", "credit",
+     None, "idea; own level tables", "https://livet.se/mahoney/"),
+    ("Oscillator DAC method", "8-bit samples through the waveform DAC of voice 3 "
+     "(\u201cSounDemoN\u201d method, described by Linus \u00c5kesson)", "credit", None,
+     "idea only", "https://www.linusakesson.net/music/platform-hopping/index.php"),
+    ("Mozer speech compression", "Zero-phase pitch periods, mirroring, 2-bit DPCM – Forrest "
+     "S. Mozer (S14001A, DigiTalker, ESS); description on the Pin Eight wiki", "credit "
+     "(patents expired)", None, "own implementation",
+     "https://pineight.com/mw/page/Mozer_compression.xhtml"),
+    ("YIN pitch detection", "Pitch periods for the Mozer mode – A. de Cheveign\u00e9 and "
+     "H. Kawahara (2002)", "credit", None, "own implementation",
+     "https://doi.org/10.1121/1.1458024"),
+    ("reSIDfp (pyresidfp)", "SID emulation used to measure the 8-bit level tables and in "
+     "the automatic tests", "GPL v2", "GPL-2.0.txt", "no (development only)",
+     "https://github.com/pyresidfp/pyresidfp"),
 ]
 
 

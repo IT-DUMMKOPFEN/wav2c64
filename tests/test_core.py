@@ -1,3 +1,4 @@
+import pytest
 import os
 import struct
 import tempfile
@@ -81,8 +82,57 @@ def test_trim_and_truncate():
     s = Settings()
     r = convert(x, 48000, 12000, 36000, s)
     assert r.wanted_samples == output_length(24000, 48000, 8000) == 4000
-    r2 = convert(x, 48000, 0, 48000, s, max_samples=1000)
-    assert r2.truncated and r2.samples == 1000
+    r2 = convert(x, 48000, 0, 48000, s, max_bytes=500)
+    assert r2.truncated and r2.samples == 1000 and r2.data_bytes == 500
+
+
+@pytest.mark.parametrize("method", ["d418", "mahoney", "oscdac", "mozer"])
+def test_methods_convert_and_fit(method):
+    rate = 22050
+    t = np.arange(rate) / rate
+    x = 0.6 * np.sin(2 * np.pi * 220 * t) * (1 + 0.3 * np.sin(2 * np.pi * 3 * t))
+    s = Settings(method=method)
+    apply_preset(s, "speech")
+    assert s.method == method                  # presets keep the method
+    r = convert(x, rate, 0, len(x), s)
+    assert r.method == method and r.samples > 0
+    assert len(r.preview) == r.samples
+    assert np.max(np.abs(r.preview)) <= 1.0001
+    if method in ("mahoney", "oscdac"):
+        assert r.data_bytes % 256 == 0 and r.data_bytes >= r.samples
+        assert r.payload[r.samples:] == bytes([128]) * (r.data_bytes - r.samples)
+    if method == "oscdac":
+        assert 11700 < r.rate < 11760
+    if method == "mozer":
+        assert r.payload[-1] == 0 and r.data_bytes < r.samples // 2
+    # memory limit
+    lim = max(256, r.data_bytes // 2)
+    r2 = convert(x, rate, 0, len(x), s, max_bytes=lim)
+    assert r2.truncated and r2.data_bytes <= lim and r2.samples < r.samples
+    txt = sample_text(r, "x.wav")
+    assert "Method: %s" % method in txt and "SAMPLE_BYTES = %d" % r.data_bytes in txt
+
+
+def test_mozer_roundtrip_and_format():
+    from wav2c64 import mozer
+    rate = 8000
+    t = np.arange(rate) / rate
+    f0 = 120 + 10 * t
+    x = sum(np.sin(2 * np.pi * k * np.cumsum(f0) / rate) / k for k in range(1, 8)) * 0.4
+    x[3000:3600] = np.random.default_rng(3).normal(0, 0.2, 600)   # unvoiced
+    x[5000:6000] = 0.0                                             # pause
+    for quarter in (False, True):
+        st = mozer.encode(x, rate, max_repeat=2, full_half=not quarter)
+        out = mozer.decode(st)
+        assert abs(len(out) - len(x)) < 300
+        kinds = {st[a] & 0xc0 for a, b in mozer.records(st)}
+        assert 0xc0 in kinds and 0x80 in kinds and (0x00 in kinds or 0x40 in kinds)
+        assert sum(b - a for a, b in mozer.records(st)) + 1 == len(st)
+        cut = mozer.truncate(st, len(st) // 2)
+        assert len(cut) <= len(st) // 2 and cut[-1] == 0
+        assert mozer.decode(cut) == out[:len(mozer.decode(cut))]
+    lv = mozer.levels(st)
+    assert lv.min() >= 0 and lv.max() <= 15
 
 
 def test_preview_and_text():

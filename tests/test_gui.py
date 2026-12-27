@@ -45,6 +45,7 @@ def test_main_window_flow(app, monkeypatch):
         write_wav16(wav, sig, 22050)
 
         win = mw.MainWindow()
+        win._reset_settings()               # independent of earlier runs
         win.show()
         win.load(wav)
         assert win.wav is not None and win.wave.total() == 22050
@@ -114,4 +115,41 @@ def test_main_window_flow(app, monkeypatch):
             assert f.read(2) == b"\x01\x08"
 
         AboutDialog(win)
+        win.close()
+
+
+def test_methods_in_gui(app, monkeypatch):
+    from wav2c64.gui import main_window as mw
+
+    with tempfile.TemporaryDirectory() as d:
+        t = np.arange(22050) / 22050.0
+        f0 = 130 + 20 * t
+        sig = sum(np.sin(2 * np.pi * k * np.cumsum(f0) / 22050) / k for k in range(1, 9)) * 0.3
+        wav = os.path.join(d, "voice.wav")
+        write_wav16(wav, sig, 22050)
+        win = mw.MainWindow()
+        win._reset_settings()
+        win.show()
+        win.load(wav)
+        win.w_preset.setCurrentIndex(win.w_preset.findData("speech"))
+        assert win.settings.preset == "speech" and win.settings.presence_db > 0
+        assert win.w_deess.isChecked() and win.w_lpf.value() > 0
+        for m in ("d418", "mahoney", "oscdac", "mozer"):
+            win.w_method.setCurrentIndex(win.w_method.findData(m))
+            assert win.settings.method == m
+            assert win.settings.preset == "speech"       # the method is no sound setting
+            _wait(app, lambda: win.result is not None and win.result_key == win._key())
+            r = win.result
+            assert r.method == m and r.samples > 0
+            assert win.wave.overlay is not None and len(win.wave.overlay[0]) == r.samples
+            assert win.w_rate.isEnabled() == (m != "oscdac")
+            assert win.w_mrep.isVisible() == (m == "mozer")
+            assert win.btn_export.isEnabled()
+            assert "BYTES" in win.mem_bar.format() and "~" not in win.mem_bar.format()
+            html = win.info.toHtml()
+            assert {"d418": "4-bit value", "mahoney": "256", "oscdac": "cycle exact",
+                    "mozer": "ring buffer"}[m] in html
+        # a too high rate for Mozer is limited
+        win.w_rate.setValue(20000)
+        assert win.w_rate.value() <= 8000
         win.close()

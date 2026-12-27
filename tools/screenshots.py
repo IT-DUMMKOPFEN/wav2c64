@@ -82,6 +82,15 @@ def main():
         win.grab().save(os.path.join(out, "fade_%s.png" % theme["name"]))
     win.w_fin.setChecked(False)
     win.w_fout.setChecked(False)
+    # speech preset with the 8-bit methods and Mozer
+    win.w_preset.setCurrentIndex(win.w_preset.findData("speech"))
+    for m in ("oscdac", "mahoney", "mozer"):
+        win.w_method.setCurrentIndex(win.w_method.findData(m))
+        win.apply_theme(NIGHT if m != "mahoney" else DAY)
+        settle()
+        win.grab().save(os.path.join(out, "method_%s.png" % m))
+    win.w_method.setCurrentIndex(win.w_method.findData("d418"))
+    win.w_preset.setCurrentIndex(win.w_preset.findData("quality"))
     win.apply_theme(NIGHT)
     a = AboutDialog(win)
     a.show()

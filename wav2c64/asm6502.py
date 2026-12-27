@@ -4,7 +4,7 @@ subset, so the app can create the PRG without an external assembler.
 
 Supported:
   labels ``name:``, constants ``NAME = expr``, ``* = expr``
-  ``!byte/!by !word/!wo !fill/!fi !pet !scr !text/!tx !raw``
+  ``!byte/!by !word/!wo !fill/!fi !align !pet !scr !text/!tx !raw``
   ``!to "file", cbm``  ``!cpu``  ``!zone``  ``!source/!src "file"``
   ``!if expr {`` ... ``} else {`` ... ``}``  ``!error "text"``
   expressions: $hex %bin decimal 'c', + - * / DIV MOD & | ^ << >>,
@@ -373,7 +373,7 @@ class Assembler:
             self._run(source, filename, depth=0)
             changed = self.sym != self.prev
             self.prev = dict(self.sym)
-            if _pass > 0 and not self.missing and not changed:
+            if _pass > 0 and not changed:
                 break
         else:
             raise AsmError("Too many passes (unstable program)")
@@ -500,6 +500,17 @@ class Assembler:
             v = self._eval(a[1]) if len(a) > 1 else 0
             for _ in range(n):
                 self._emit(v)
+        elif op in ("align", "al"):
+            # !align andvalue, equalvalue [, fill]: fill until (* & and) == equal
+            a = _split_args(args)
+            andv, eqv = self._eval(a[0]), self._eval(a[1])
+            fill = self._eval(a[2]) if len(a) > 2 else 0xea
+            guard = 0
+            while (self.pc & andv) != eqv:
+                self._emit(fill)
+                guard += 1
+                if guard > 0x10000:
+                    raise AsmError("!align never matches")
         elif op == "pet":
             self._strings_or_exprs(args, _pet)
         elif op == "scr":

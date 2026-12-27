@@ -8,6 +8,8 @@ from dataclasses import dataclass, asdict, field
 import numpy as np
 
 from . import APP_NAME, VERSION
+from . import mozer, sidtables
+from .sidconst import METHODS, RATE_LIMITS, osc_rate
 
 C64_MEMORY_END = 0xD000     # sample data must end below the I/O area
 
@@ -35,6 +37,14 @@ class Settings:
     fade_in_s: float = 1.0        # length in seconds
     fade_out: bool = False        # fade out from 100 % to 0 %
     fade_out_s: float = 1.0
+    method: str = "d418"          # "d418", "mahoney", "oscdac", "mozer"
+    lowpass_hz: float = 0.0       # 0 = off (else limited to 0.45 * rate)
+    presence_db: float = 0.0      # speech presence boost around 2.8 kHz
+    deess: bool = False           # tame sharp "s" sounds
+    comp_attack_ms: float = 2.0
+    comp_release_ms: float = 120.0
+    mozer_repeat: int = 2         # Mozer: max. repeats of one pitch period
+    mozer_quarter: bool = False   # Mozer: store only a quarter period (smaller)
 
     def to_dict(self):
         return asdict(self)
@@ -51,14 +61,25 @@ class Settings:
         return s
 
 
+_NEUTRAL = dict(lowpass_hz=0.0, presence_db=0.0, deess=False,
+                comp_attack_ms=2.0, comp_release_ms=120.0)
 PRESETS = {
     "quality": dict(normalize=True, gain_db=0.0, highpass_hz=80.0, comp_ratio=3.0,
                     comp_threshold_db=-20.0, limiter_db=6.0, gate_db=-30.0,
-                    noise_shaping=0.0, dither=False),
+                    noise_shaping=0.0, dither=False, **_NEUTRAL),
+    # speech: band limit to the voice range, lift the consonants
+    # (presence), tame "s" sounds, fast syllable compressor, clean pauses
+    "speech": dict(normalize=True, gain_db=0.0, highpass_hz=150.0, comp_ratio=4.0,
+                   comp_threshold_db=-24.0, limiter_db=6.0, gate_db=-36.0,
+                   noise_shaping=0.0, dither=False, lowpass_hz=7000.0,
+                   presence_db=4.0, deess=True, comp_attack_ms=1.0,
+                   comp_release_ms=60.0),
     "clean": dict(normalize=True, gain_db=0.0, highpass_hz=0.0, comp_ratio=1.0,
                   comp_threshold_db=-20.0, limiter_db=0.0, gate_db=0.0,
-                  noise_shaping=0.0, dither=False),
+                  noise_shaping=0.0, dither=False, **_NEUTRAL),
 }
+PRESET_NAMES = {"quality": "Quality (recommended)", "speech": "Speech (clear voice)",
+                "clean": "Clean (no processing)", "custom": "Custom"}
 
 
 def apply_preset(settings, name):
@@ -221,6 +242,48 @@ def highpass(x, fc, rate):
     return y
 
 
+def biquad(x, b0, b1, b2, a1, a2):
+    y = np.empty_like(x)
+    x1 = x2 = y1 = y2 = 0.0
+    for i, xi in enumerate(x.tolist()):
+        yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2, x1, y2, y1 = x1, xi, y1, yi
+        y[i] = yi
+    return y
+
+
+def lowpass(x, fc, rate):
+    """2nd order Butterworth low pass."""
+    w = 2 * math.pi * fc / rate
+    cw, al = math.cos(w), math.sin(w) / (2 * 0.7071)
+    a0 = 1 + al
+    return biquad(x, (1 - cw) / 2 / a0, (1 - cw) / a0, (1 - cw) / 2 / a0,
+                  -2 * cw / a0, (1 - al) / a0)
+
+
+def peaking(x, fc, gain_db, q, rate):
+    """Peaking EQ (RBJ cookbook)."""
+    A = 10 ** (gain_db / 40.0)
+    w = 2 * math.pi * fc / rate
+    cw, al = math.cos(w), math.sin(w) / (2 * q)
+    a0 = 1 + al / A
+    return biquad(x, (1 + al * A) / a0, -2 * cw / a0, (1 - al * A) / a0,
+                  -2 * cw / a0, (1 - al / A) / a0)
+
+
+def deesser(x, rate, ratio=0.35):
+    """Reduce the sharp band (around 's') when it dominates the signal."""
+    fc = min(4500.0, 0.33 * rate)
+    hf = highpass(x, fc, rate)
+    e_hf = _envelope(hf, rate, 1.0, 40.0)
+    e_all = _envelope(x, rate, 1.0, 40.0)
+    lim = ratio * e_all
+    g = np.ones_like(x)
+    m = e_hf > lim
+    g[m] = lim[m] / e_hf[m]
+    return x - hf * (1.0 - g)
+
+
 def _envelope(x, rate, att_ms, rel_ms):
     """Peak envelope forward and backward (acts like look-ahead)."""
     ga = math.exp(-1.0 / (rate * att_ms / 1000.0))
@@ -247,9 +310,9 @@ def _scale_to_peak(x):
     return x / p if p > 1e-9 else x
 
 
-def compress(x, rate, ratio, thr_db):
+def compress(x, rate, ratio, thr_db, att_ms=2.0, rel_ms=120.0):
     thr = 10 ** (thr_db / 20.0)
-    e = _envelope(x, rate, 2.0, 120.0)
+    e = _envelope(x, rate, att_ms, rel_ms)
     g = np.ones_like(x)
     m = e > thr
     g[m] = (e[m] / thr) ** (1.0 / ratio - 1.0)
@@ -316,16 +379,18 @@ def apply_fades(x, rate, s):
     return x * g
 
 
-def quantize(x, shaping=0.0, dither=False, seed=1234):
-    """-1..1 -> 4 bit levels 0..15, silence exactly on level 8.
-    Returns (nibbles uint8, snr_db or None)."""
-    v = x * 7.5
+def quantize(x, shaping=0.0, dither=False, seed=1234, bits=4):
+    """-1..1 -> 4 bit levels 0..15 (silence exactly on level 8) or, with
+    bits=8, 8 bit values 1..255 (silence 128).
+    Returns (levels uint8, snr_db or None)."""
+    half, lo, hi, offs = (7.5, -8, 7, 8) if bits == 4 else (127.0, -127, 127, 128)
+    v = x * half
     n = len(v)
     if n == 0:
         return np.zeros(0, np.uint8), None
     rng = np.random.default_rng(seed)
     if shaping <= 0 and not dither:
-        q = np.clip(np.floor(v + 0.5), -8, 7)
+        q = np.clip(np.floor(v + 0.5), lo, hi)
         q[v == 0.0] = 0
         err_seq = q - v
     else:
@@ -341,7 +406,7 @@ def quantize(x, shaping=0.0, dither=False, seed=1234):
                 continue
             t = vi - shaping * err
             qi = math.floor(t + dl[i] + 0.5)
-            qi = -8 if qi < -8 else (7 if qi > 7 else qi)
+            qi = lo if qi < lo else (hi if qi > hi else qi)
             err = qi - (vi - shaping * err)
             err = max(-1.5, min(1.5, err))
             ql[i] = qi
@@ -362,42 +427,76 @@ def quantize(x, shaping=0.0, dither=False, seed=1234):
     sig = float(np.sum(v[~silent] ** 2))
     noise = float(np.sum(lp[~silent] ** 2))
     snr = 10 * math.log10(sig / noise) if sig > 0 and noise > 0 else None
-    return (q + 8).astype(np.uint8), snr
+    return (q + offs).astype(np.uint8), snr
+
+
+def method_rate(s):
+    """The sample rate actually used by the method (Hz, may be fractional)."""
+    if s.method == "oscdac":
+        return osc_rate(ntsc=(s.machine == 2))
+    lim = RATE_LIMITS.get(s.method) or RATE_LIMITS["d418"]
+    return int(max(lim[0], min(lim[1], int(s.sample_rate))))
+
+
+def preview_chip(s):
+    return 8580 if s.sid == 2 else 6581
 
 
 @dataclass
 class Result:
-    nibbles: np.ndarray       # uint8 0..15, even length
-    rate: int
+    method: str
+    rate: float
     samples: int              # real sample count (before padding)
+    payload: bytes            # data for the player (the !byte lines)
+    preview: np.ndarray       # simulated C64 output at *rate*, -1..1
     snr_db: object            # float or None
     wanted_samples: int       # samples of the full selection
     truncated: bool
+    signal: object = None     # processed float signal before quantisation
+    nibbles: object = None    # 4-bit levels (method d418 only)
+    chip: int = 6581          # SID model the preview was made for
+    needed_bytes: int = 0     # bytes the whole selection would need
 
     @property
     def data_bytes(self):
-        return len(self.nibbles) // 2
+        return len(self.payload)
 
     @property
     def duration(self):
         return self.samples / float(self.rate)
 
     def packed(self):
-        n = self.nibbles
-        return bytes(((n[0::2] << 4) | n[1::2]).astype(np.uint8).tolist())
+        return self.payload
 
 
 def output_length(sel_frames, src_rate, rate):
     return int(math.floor(sel_frames * rate / float(src_rate)))
 
 
-def convert(mono, src_rate, start, end, s, max_samples=None):
-    """Convert mono[start:end] (source frames) with settings *s*."""
+def bytes_to_samples(method, n_bytes):
+    """How many samples fit into *n_bytes* (None = depends on the sound)."""
+    if method == "d418":
+        return 2 * n_bytes
+    if method in ("mahoney", "oscdac"):
+        return (n_bytes // 256) * 256
+    return None
+
+
+def samples_to_bytes(method, n):
+    if method == "d418":
+        return (n + 1) // 2
+    if method in ("mahoney", "oscdac"):
+        return ((n + 255) // 256) * 256
+    return None
+
+
+def process(mono, src_rate, start, end, s, rate, max_samples=None):
+    """Resample mono[start:end] to *rate* and apply the sound shaping.
+    Returns (signal -1..1, wanted_samples, truncated)."""
     start = max(0, int(start))
     end = min(len(mono), int(end))
     if end <= start:
-        return Result(np.zeros(0, np.uint8), s.sample_rate, 0, None, 0, False)
-    rate = int(s.sample_rate)
+        return np.zeros(0), 0, False
     wanted = output_length(end - start, src_rate, rate)
     n_out = wanted
     truncated = False
@@ -422,10 +521,19 @@ def convert(mono, src_rate, start, end, s, max_samples=None):
     y = y - (y.mean() if len(y) else 0.0)
     if s.highpass_hz > 0:
         y = highpass(y, s.highpass_hz, rate)
+    if s.lowpass_hz > 0:
+        fc = min(float(s.lowpass_hz), 0.45 * rate)
+        if fc < 0.44 * rate:          # above that the resampler already did it
+            y = lowpass(y, fc, rate)
+    if s.presence_db:
+        y = peaking(y, min(2800.0, 0.35 * rate), s.presence_db, 0.9, rate)
     if s.normalize:
         y = _scale_to_peak(y)
+    if s.deess:
+        y = deesser(y, rate)
     if s.comp_ratio > 1:
-        y = compress(y, rate, s.comp_ratio, -abs(s.comp_threshold_db))
+        y = compress(y, rate, s.comp_ratio, -abs(s.comp_threshold_db),
+                     max(0.1, s.comp_attack_ms), max(1.0, s.comp_release_ms))
     if s.limiter_db > 0:
         y = limiter(y, s.limiter_db)
     if s.gate_db < 0:
@@ -433,40 +541,102 @@ def convert(mono, src_rate, start, end, s, max_samples=None):
     peak = np.max(np.abs(y)) if len(y) else 0.0
     scale = 1.0 / peak if (s.normalize and peak > 1e-9) else 1.0
     scale *= 10 ** (s.gain_db / 20.0)
-    y = apply_fades(y * scale, rate, s)
-    nib, snr = quantize(y, max(0.0, min(1.0, s.noise_shaping)), s.dither)
-    samples = len(nib)
-    if len(nib) & 1:
-        nib = np.concatenate([nib, nib[-1:]])
-    return Result(nib, rate, samples, snr, wanted, truncated)
+    y = np.clip(apply_fades(y * scale, rate, s), -1.0, 1.0)
+    return y, wanted, truncated
+
+
+def _snr(signal, preview):
+    """Weighted noise estimate of preview against the signal (dB)."""
+    n = min(len(signal), len(preview))
+    if n == 0:
+        return None
+    x, p = signal[:n], preview[:n]
+    silent = x == 0.0
+    e = p - x
+    e[silent] = 0.0
+    lp = np.convolve(e, [0.25, 0.5, 0.25], mode="same")
+    sig = float(np.sum(x[~silent] ** 2))
+    noise = float(np.sum(lp[~silent] ** 2))
+    return 10 * math.log10(sig / noise) if sig > 0 and noise > 0 else None
+
+
+def convert(mono, src_rate, start, end, s, max_bytes=None):
+    """Convert mono[start:end] (source frames) with settings *s*.
+    *max_bytes*: free player memory, the result is cut to fit."""
+    method = s.method if s.method in METHODS else "d418"
+    rate = method_rate(s)
+    chip = preview_chip(s)
+    max_samples = bytes_to_samples(method, max_bytes) if max_bytes is not None else None
+    y, wanted, truncated = process(mono, src_rate, start, end, s, rate, max_samples)
+    shaping = max(0.0, min(1.0, s.noise_shaping))
+    if method == "d418":
+        nib, snr = quantize(y, shaping, s.dither)
+        samples = len(nib)
+        if len(nib) & 1:
+            nib = np.concatenate([nib, nib[-1:]])
+        payload = bytes(((nib[0::2] << 4) | nib[1::2]).astype(np.uint8).tolist())
+        preview = (nib[:samples].astype(np.float64) - 7.5) / 7.5
+        return Result(method, rate, samples, payload, preview, snr, wanted,
+                      truncated, y, nib, chip, samples_to_bytes(method, wanted))
+    if method in ("mahoney", "oscdac"):
+        k, _ = quantize(y, shaping, s.dither, bits=8)
+        samples = len(k)
+        pad = (-samples) % 256
+        payload = bytes(k.tolist()) + bytes([128]) * pad
+        name = "MAHONEY" if method == "mahoney" else "OSC"
+        table = np.asarray(getattr(sidtables, "%s_LEVEL_%d" % (name, chip)))
+        preview = table[k]
+        return Result(method, rate, samples, payload, preview, _snr(y, preview),
+                      wanted, truncated, y, None, chip, samples_to_bytes(method, wanted))
+    # mozer
+    stream = mozer.encode(y, rate, max_repeat=max(1, int(s.mozer_repeat)),
+                          full_half=not s.mozer_quarter)
+    needed = len(stream)
+    if max_bytes is not None and len(stream) > max_bytes:
+        stream = mozer.truncate(stream, max_bytes)
+        truncated = True
+    lv = mozer.levels(stream)
+    preview = (lv.astype(np.float64) - 7.5) / 7.5
+    return Result(method, rate, len(lv), stream, preview, None, wanted,
+                  truncated, y, None, chip, needed)
 
 
 def preview_audio(result, out_rate=44100):
-    """Simulate the C64 output: sample and hold of the 16 levels."""
-    n = result.samples
+    """Simulate the C64 output: sample and hold of the output levels."""
+    n = len(result.preview)
     if n == 0:
         return np.zeros(0)
     m = int(n * out_rate / float(result.rate))
-    idx = np.minimum((np.arange(m) * result.rate) // out_rate, n - 1)
-    lv = result.nibbles[:n][idx].astype(np.float64)
-    return (lv - 7.5) / 7.5 * 0.85
+    idx = np.minimum((np.arange(m) * result.rate / out_rate).astype(np.int64), n - 1)
+    return result.preview[idx] * 0.85
+
+
+_TEXT_INFO = {
+    "d418": "2 samples per byte, high nibble first, levels 0..15 for $D418",
+    "mahoney": "1 sample per byte, 128 = silence; the player maps it to $D418 "
+               "values for the detected SID (Mahoney 8-bit table)",
+    "oscdac": "1 sample per byte, 128 = silence; the player maps it to "
+              "oscillator values for the detected SID (8-bit oscillator DAC)",
+    "mozer": "Mozer compressed speech stream (see the player source), ends with 0",
+}
 
 
 def sample_text(result, source_name="", sel=None):
     """The data file in ACME !byte format."""
-    data = result.packed()
+    data = result.payload
     lines = [
-        "; %s %s - 4-bit sample data for the C64 player" % (APP_NAME, VERSION),
+        "; %s %s - sample data for the C64 player" % (APP_NAME, VERSION),
         "; Source: %s" % (source_name or "-"),
     ]
     if sel:
         lines.append("; Selection: %.3f s - %.3f s" % sel)
     lines += [
-        "; %d samples, %d bytes, %d Hz, %.2f seconds" % (
+        "; Method: %s" % result.method,
+        "; %d samples, %d bytes, %.0f Hz, %.2f seconds" % (
             result.samples, len(data), result.rate, result.duration),
-        "; 2 samples per byte, high nibble first, levels 0..15 for $D418",
+        "; " + _TEXT_INFO[result.method],
         "",
-        "SAMPLE_RATE  = %d" % result.rate,
+        "SAMPLE_RATE  = %d" % int(round(result.rate)),
         "SAMPLE_BYTES = %d" % len(data),
         "",
     ]

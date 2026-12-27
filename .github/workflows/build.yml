@@ -2,7 +2,7 @@ name: Test and build
 
 # Builds are published as files of a GitHub (pre-)release instead of
 # workflow artifacts (release files do not count against the artifact quota):
-#   pull request / manual run  -> release "preview-0.2b" (replaced every run)
+#   pull request / manual run  -> release "preview-0.3b" (replaced every run)
 #   tag v*                     -> release with the tag name
 #   manual run with "release"  -> release v<VERSION> (tag created by the workflow,
 #                                 notes from RELEASE_NOTES.md, files from docs/)
@@ -28,7 +28,7 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  PREVIEW_TAG: preview-0.2b
+  PREVIEW_TAG: preview-0.3b
 
 jobs:
   test:
@@ -89,8 +89,8 @@ jobs:
             gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag -y >/dev/null 2>&1 || true
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "WAV2C64 $VER" --notes-file RELEASE_NOTES.md --latest
-            if ls docs/*.doc >/dev/null 2>&1; then
-              gh release upload "$TAG" docs/*.doc --clobber -R "$GITHUB_REPOSITORY"
+            if ls docs/*"$VER"*.doc >/dev/null 2>&1; then
+              gh release upload "$TAG" docs/*"$VER"*.doc --clobber -R "$GITHUB_REPOSITORY"
             fi
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="$GITHUB_REF_NAME"
@@ -102,7 +102,7 @@ jobs:
             SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag -y >/dev/null 2>&1 || true
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --target "$SHA" \
-              --title "WAV2C64 0.2b preview build" \
+              --title "WAV2C64 0.3b preview build" \
               --notes "Automatic test build of commit $SHA (not a final release)."
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

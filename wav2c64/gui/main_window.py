@@ -17,8 +17,10 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, VERSION, AUTHOR
-from ..core import (FADE_MAX_S, PRESETS, Settings, WavError, apply_preset, convert,
-                    fade_lengths, load_wav, output_length, preview_audio, write_wav16)
+from ..core import (FADE_MAX_S, PRESETS, PRESET_NAMES, Settings, WavError, apply_preset,
+                    bytes_to_samples, convert, fade_lengths, load_wav, method_rate,
+                    output_length, preview_audio, samples_to_bytes, write_wav16)
+from ..sidconst import METHOD_NAMES, METHODS, RATE_LIMITS
 from ..export import build_project, player_info, write_project
 from .dialogs import AboutDialog, ExportDialog, asset
 from .theme import DAY, NIGHT, palette_for, stylesheet_for
@@ -37,15 +39,15 @@ class _Signals(QObject):
 
 
 class _ConvertJob(QRunnable):
-    def __init__(self, rid, mono, rate, s0, s1, settings, max_samples):
+    def __init__(self, rid, mono, rate, s0, s1, settings, max_bytes):
         super().__init__()
-        self.args = (rid, mono, rate, s0, s1, settings, max_samples)
+        self.args = (rid, mono, rate, s0, s1, settings, max_bytes)
         self.signals = _Signals()
 
     def run(self):
         rid, mono, rate, s0, s1, st, mx = self.args
         try:
-            r = convert(mono, rate, s0, s1, st, max_samples=mx)
+            r = convert(mono, rate, s0, s1, st, max_bytes=mx)
             self.signals.done.emit(rid, r, None)
         except Exception as e:  # report to the GUI
             self.signals.done.emit(rid, None, e)
@@ -197,10 +199,10 @@ class MainWindow(QMainWindow):
         self.btn_play_orig = QPushButton("▶  Original")
         self.btn_play_orig.setToolTip("Play the selected part of the original file")
         self.btn_play_orig.clicked.connect(lambda: self.toggle_play("orig"))
-        self.btn_play_c64 = QPushButton("▶  C64 4-bit")
+        self.btn_play_c64 = QPushButton("▶  C64 sound")
         self.btn_play_c64.setToolTip("Play the converted 4-bit sample as the C64 will play it (Space)")
         self.btn_play_c64.clicked.connect(lambda: self.toggle_play("c64"))
-        self.chk_overlay = QCheckBox("Show 4-bit result in the wave")
+        self.chk_overlay = QCheckBox("Show the C64 result in the wave")
         self.chk_overlay.setChecked(self.qs.value("overlay", "true") == "true")
         self.chk_overlay.toggled.connect(self._on_overlay)
         self.wave.show_overlay = self.chk_overlay.isChecked()
@@ -283,20 +285,47 @@ class MainWindow(QMainWindow):
             w.valueChanged.connect(self._on_setting)
             return w
 
+        # playback method
+        g = QGroupBox("C64 METHOD")
+        f = QFormLayout(g)
+        self.w_method = QComboBox()
+        for m in METHODS:
+            self.w_method.addItem(METHOD_NAMES[m], m)
+        self.w_method.setToolTip("How the C64 plays the sound. All four can be used for speech.")
+        self.w_method.currentIndexChanged.connect(self._on_setting)
+        f.addRow("Method:", self.w_method)
+        self.lbl_method = QLabel()
+        self.lbl_method.setObjectName("muted")
+        self.lbl_method.setWordWrap(True)
+        f.addRow("", self.lbl_method)
+        self.w_mrep = spin(QSpinBox, 1, 6, 1,
+                           tip="Mozer: how often one pitch period may be repeated. "
+                               "More = smaller, but more robotic.")
+        self.lbl_mrep = QLabel("Repeats:")
+        f.addRow(self.lbl_mrep, self.w_mrep)
+        self.w_mquarter = QCheckBox("Quarter period only (smaller, rougher)")
+        self.w_mquarter.setToolTip("Mozer: store a quarter instead of half of each period "
+                                   "(original DigiTalker style).")
+        self.w_mquarter.toggled.connect(self._on_setting)
+        f.addRow("", self.w_mquarter)
+        v.addWidget(g)
+
         # sample
         g = QGroupBox("SAMPLE")
         f = QFormLayout(g)
-        self.w_rate = spin(QSpinBox, 2000, 12000, 100, " Hz",
+        self.w_rate = spin(QSpinBox, 2000, 20000, 100, " Hz",
                            tip="Samples per second on the C64. Higher = brighter sound but more "
                                "memory. 8000 Hz is a good default.")
         f.addRow("Sample rate:", self.w_rate)
         rr = QHBoxLayout()
-        for r in (4000, 6000, 8000, 10000, 11025):
+        self.rate_buttons = []
+        for r in (4000, 6000, 8000, 11025, 16000):
             b = QPushButton(str(r))
             b.setObjectName("small")
             b.setToolTip("Set %d Hz" % r)
             b.clicked.connect(lambda _=False, r=r: self.w_rate.setValue(r))
             rr.addWidget(b)
+            self.rate_buttons.append((r, b))
         f.addRow("", rr)
         self.lbl_rate = QLabel()
         self.lbl_rate.setObjectName("muted")
@@ -339,11 +368,12 @@ class MainWindow(QMainWindow):
         g = QGroupBox("SOUND / NOISE")
         f = QFormLayout(g)
         self.w_preset = QComboBox()
-        self.w_preset.addItem("Quality (recommended)", "quality")
-        self.w_preset.addItem("Clean (no processing)", "clean")
-        self.w_preset.addItem("Custom", "custom")
+        for key in ("quality", "speech", "clean", "custom"):
+            self.w_preset.addItem(PRESET_NAMES[key], key)
         self.w_preset.setToolTip("Quality: high-pass, compressor, limiter and noise gate make "
-                                 "the most of the 16 volume levels - much less noise.")
+                                 "the most of the volume levels - much less noise.\n"
+                                 "Speech: voice band only, clearer consonants (presence), "
+                                 "tamed 's' sounds, fast compressor, clean pauses.")
         self.w_preset.currentIndexChanged.connect(self._on_preset)
         f.addRow("Preset:", self.w_preset)
         self.w_norm = QCheckBox("Normalize to full level")
@@ -356,6 +386,17 @@ class MainWindow(QMainWindow):
         self.w_hpf = spin(QSpinBox, 0, 500, 10, " Hz", special="Off",
                           tip="High-pass: removes rumble and deep bass that waste levels.")
         f.addRow("High-pass:", self.w_hpf)
+        self.w_lpf = spin(QSpinBox, 0, 10000, 100, " Hz", special="Off",
+                          tip="Low-pass: removes hiss above the voice range (speech: 3500-7000 Hz).")
+        f.addRow("Low-pass:", self.w_lpf)
+        self.w_pres = spin(QDoubleSpinBox, 0, 9, 0.5, " dB", special="Off",
+                           tip="Presence: lifts the range around 2.8 kHz where the consonants "
+                               "are - makes speech easier to understand.")
+        f.addRow("Presence:", self.w_pres)
+        self.w_deess = QCheckBox("De-esser")
+        self.w_deess.setToolTip("Tames sharp 's' and 'sh' sounds, which turn into hiss on the C64.")
+        self.w_deess.toggled.connect(self._on_setting)
+        f.addRow("", self.w_deess)
         self.w_comp = spin(QDoubleSpinBox, 1, 10, 0.5, ":1", special="Off",
                            tip="Compressor ratio: makes quiet parts louder, so they are not "
                                "lost in the noise.")
@@ -398,9 +439,11 @@ class MainWindow(QMainWindow):
         self.w_machine.currentIndexChanged.connect(self._on_setting)
         f.addRow("Machine:", self.w_machine)
         self.w_sid = QComboBox()
-        self.w_sid.addItems(["Auto detect", "6581 (old)", "8580 (new, digi boost)"])
-        self.w_sid.setToolTip("The 8580 SID is nearly silent with $D418 samples - the player "
-                              "switches on a digi boost for it.")
+        self.w_sid.addItems(["Auto detect", "6581 (old)", "8580 (new)"])
+        self.w_sid.setToolTip("Auto detect is best. The 8580 is nearly silent with 4-bit $D418 "
+                              "samples - the player switches on a digi boost. The 8-bit "
+                              "methods use a table for each chip. A fixed choice also sets "
+                              "the chip for the C64 sound preview.")
         self.w_sid.currentIndexChanged.connect(self._on_setting)
         f.addRow("SID chip:", self.w_sid)
         self.w_loop = QComboBox()
@@ -497,7 +540,7 @@ class MainWindow(QMainWindow):
 
     def _update_play_buttons(self):
         self.btn_play_orig.setText("■  Stop" if self.play_mode == "orig" else "▶  Original")
-        self.btn_play_c64.setText("■  Stop" if self.play_mode == "c64" else "▶  C64 4-bit")
+        self.btn_play_c64.setText("■  Stop" if self.play_mode == "c64" else "▶  C64 sound")
 
     # ============================================================ files
     def open_dialog(self):
@@ -547,7 +590,14 @@ class MainWindow(QMainWindow):
     def _settings_to_widgets(self):
         s = self.settings
         self._updating = True
+        self.w_method.setCurrentIndex(max(0, self.w_method.findData(s.method)))
+        self.w_mrep.setValue(int(s.mozer_repeat))
+        self.w_mquarter.setChecked(s.mozer_quarter)
+        self.w_lpf.setValue(int(s.lowpass_hz))
+        self.w_pres.setValue(float(s.presence_db))
+        self.w_deess.setChecked(s.deess)
         self.w_rate.setValue(s.sample_rate)
+        self._update_method_widgets()
         idx = self.w_preset.findData(s.preset)
         self.w_preset.setCurrentIndex(max(0, idx))
         self.w_norm.setChecked(s.normalize)
@@ -572,7 +622,14 @@ class MainWindow(QMainWindow):
 
     def _widgets_to_settings(self):
         s = self.settings
-        s.sample_rate = self.w_rate.value()
+        s.method = self.w_method.currentData()
+        s.mozer_repeat = self.w_mrep.value()
+        s.mozer_quarter = self.w_mquarter.isChecked()
+        s.lowpass_hz = float(self.w_lpf.value())
+        s.presence_db = float(self.w_pres.value())
+        s.deess = self.w_deess.isChecked()
+        if self.w_rate.isEnabled():         # (shows the fixed rate otherwise)
+            s.sample_rate = self.w_rate.value()
         s.normalize = self.w_norm.isChecked()
         s.gain_db = self.w_gain.value()
         s.highpass_hz = float(self.w_hpf.value())
@@ -597,8 +654,11 @@ class MainWindow(QMainWindow):
         self.lbl_shape.setText("%d %%" % self.w_shape.value())
         self._update_fade_labels()
         sender = self.sender()
+        if sender is self.w_method:
+            self._update_method_widgets()
         processing = (self.w_norm, self.w_gain, self.w_hpf, self.w_comp, self.w_thr,
-                      self.w_lim, self.w_gate, self.w_shape, self.w_dither)
+                      self.w_lim, self.w_gate, self.w_shape, self.w_dither, self.w_lpf,
+                      self.w_pres, self.w_deess)
         if sender in processing and self.w_preset.currentData() != "custom":
             self._updating = True
             self.w_preset.setCurrentIndex(self.w_preset.findData("custom"))
@@ -617,6 +677,41 @@ class MainWindow(QMainWindow):
         self._widgets_to_settings()
         self._save_settings()
         self._schedule()
+
+    _METHOD_INFO = {
+        "d418": "Classic: 16 volume steps, works on every C64 and emulator. "
+                "2 samples per byte - the longest sound.",
+        "mahoney": "About 6-7 bits instead of 4 on both SIDs: clearly less hiss. "
+                   "1 sample per byte (half the length). Experimental: the levels were "
+                   "measured in the reSIDfp emulation, real chips differ a little.",
+        "oscdac": "The cleanest: real 8-bit through the voice 3 waveform DAC with a "
+                  "correction table, fixed rate about 11.7 kHz, screen off while playing. "
+                  "1 sample per byte. Experimental: emulators with a simple SID play it badly.",
+        "mozer": "Like Impossible Mission / Ghostbusters: pitch periods are made zero-phase, "
+                 "mirrored and repeated, 2-bit DPCM. Roughly 2.5-3x longer speech, "
+                 "sounds a bit synthetic. Use 6000-8000 Hz and speech only.",
+    }
+
+    def _update_method_widgets(self):
+        m = self.w_method.currentData() or "d418"
+        self.lbl_method.setText(self._METHOD_INFO[m])
+        is_mozer = m == "mozer"
+        for wdg in (self.lbl_mrep, self.w_mrep, self.w_mquarter):
+            wdg.setVisible(is_mozer)
+        lim = RATE_LIMITS.get(m)
+        fixed = lim is None
+        self.w_rate.setEnabled(not fixed)
+        old = self._updating
+        self._updating = True
+        if fixed:                           # show the fixed rate of the method
+            self.w_rate.setRange(2000, 20000)
+            self.w_rate.setValue(int(round(method_rate(replace(self.settings, method=m)))))
+        else:
+            self.w_rate.setRange(lim[0], lim[1])
+            self.w_rate.setValue(self.settings.sample_rate)
+        self._updating = old
+        for r, b in self.rate_buttons:
+            b.setEnabled(not fixed and lim[0] <= r <= lim[1])
 
     def _update_fade_labels(self):
         for chk, sl, lbl in ((self.w_fin, self.w_fin_len, self.lbl_fin),
@@ -672,8 +767,11 @@ class MainWindow(QMainWindow):
         return (self.wave.s0, self.wave.s1, json.dumps(self.settings.to_dict(), sort_keys=True),
                 id(self.wav))
 
-    def _max_samples(self):
-        return 2 * player_info(self.settings.sample_rate)[1]
+    def _rate(self):
+        return method_rate(self.settings)
+
+    def _free(self):
+        return player_info(self._rate(), self.settings.method)[1]
 
     def _schedule(self):
         self._update_state()
@@ -686,7 +784,7 @@ class MainWindow(QMainWindow):
         self.req_id += 1
         self.busy = True
         job = _ConvertJob(self.req_id, self.mono, self.wav.rate, self.wave.s0, self.wave.s1,
-                          replace(self.settings), self._max_samples())
+                          replace(self.settings), self._free())
         job.signals.done.connect(self._on_converted)
         self.jobs.append(job)
         job.setAutoDelete(False)
@@ -705,7 +803,7 @@ class MainWindow(QMainWindow):
             return
         self.result = result
         self.result_key = self._pending_key
-        self.wave.set_overlay(result.nibbles[:result.samples], result.rate)
+        self.wave.set_overlay(result.preview, result.rate)
         self._update_state()
 
     def _current_result_sync(self):
@@ -719,23 +817,40 @@ class MainWindow(QMainWindow):
         try:
             self.req_id += 1
             r = convert(self.mono, self.wav.rate, self.wave.s0, self.wave.s1,
-                        replace(self.settings), max_samples=self._max_samples())
+                        replace(self.settings), max_bytes=self._free())
         finally:
             QApplication.restoreOverrideCursor()
         self.busy = False
         self.result, self.result_key = r, self._key()
-        self.wave.set_overlay(r.nibbles[:r.samples], r.rate)
+        self.wave.set_overlay(r.preview, r.rate)
         self._update_state()
         return r
 
     # ============================================================ state
     def _needed(self):
-        """(needed bytes, free bytes) for the current selection."""
-        start, free = player_info(self.settings.sample_rate)
+        """(needed bytes, free bytes, exact) for the current selection."""
+        free = self._free()
         if self.wav is None:
-            return 0, free
-        n = output_length(self.wave.s1 - self.wave.s0, self.wav.rate, self.settings.sample_rate)
-        return (n + 1) // 2, free
+            return 0, free, True
+        n = output_length(self.wave.s1 - self.wave.s0, self.wav.rate, self._rate())
+        need = samples_to_bytes(self.settings.method, n)
+        if need is not None:
+            return need, free, True
+        r = self.result                     # Mozer: known after converting
+        if r is not None and self.result_key == self._key():
+            return r.needed_bytes, free, True
+        return int(n * 0.2), free, False    # rough guess until then
+
+    def _seconds_for(self, n_bytes):
+        rate = self._rate()
+        n = bytes_to_samples(self.settings.method, n_bytes)
+        if n is None:                       # Mozer: from the current ratio
+            r = self.result
+            if r is not None and r.data_bytes:
+                n = n_bytes * r.samples / float(r.data_bytes)
+            else:
+                n = n_bytes * 5
+        return n / float(rate)
 
     def _update_mem_style(self):
         level = self.mem_bar.property("level") or "ok"
@@ -744,31 +859,37 @@ class MainWindow(QMainWindow):
         self.mem_bar.style().polish(self.mem_bar)
 
     def _update_state(self):
-        rate = self.settings.sample_rate
-        need, free = self._needed()
-        max_s = free * 2 / float(rate)
-        self.lbl_rate.setText("Frequencies up to %.1f kHz. Max. length at %d Hz: %.1f s." % (
-            rate / 2000.0 * 0.95, rate, max_s))
+        rate = self._rate()
+        need, free, exact = self._needed()
+        max_s = self._seconds_for(free)
+        about = "" if bytes_to_samples(self.settings.method, 1) is not None else "about "
+        fixed = " (fixed for this method)" if RATE_LIMITS.get(self.settings.method) is None else ""
+        self.lbl_rate.setText("%d Hz%s. Frequencies up to %.1f kHz. Max. length: %s%.1f s." % (
+            round(rate), fixed, rate / 2000.0 * 0.95, about, max_s))
         too_big = need > free
         self.mem_bar.setRange(0, free)
         self.mem_bar.setValue(min(need, free))
         pct = 100.0 * need / free if free else 0
-        self.mem_bar.setFormat("%s / %s BYTES  (%d%%)" % (_fmt_bytes(need), _fmt_bytes(free), pct))
+        self.mem_bar.setFormat("%s%s / %s BYTES  (%d%%)" % (
+            "" if exact else "~", _fmt_bytes(need), _fmt_bytes(free), pct))
         level = "bad" if too_big else ("warn" if pct > 85 else "ok")
         if self.mem_bar.property("level") != level:
             self.mem_bar.setProperty("level", level)
             self._update_mem_style()
         if self.wav is None:
-            self.lbl_mem.setText("The C64 has room for %s bytes of sample data ($%04X–$CFFF). "
-                                 "At %d Hz that is %.1f seconds." % (
-                                     _fmt_bytes(free), 0xD000 - free, rate, max_s))
+            self.lbl_mem.setText("The C64 has room for %s bytes of sample data. "
+                                 "At %d Hz that is %s%.1f seconds." % (
+                                     _fmt_bytes(free), round(rate), about, max_s))
         elif too_big:
-            over = (need - free) * 2 / float(rate)
-            self.lbl_mem.setText("<b>Too big!</b> The selection needs %.2f s less – trim it "
-                                 "or lower the sample rate (max. %.1f s at %d Hz)." % (over, max_s, rate))
+            over = self._seconds_for(need - free)
+            self.lbl_mem.setText("<b>Too big!</b> The selection needs %s%.2f s less – trim it, "
+                                 "lower the sample rate or choose another method "
+                                 "(max. %s%.1f s)." % (about, over, about, max_s))
+        elif not exact:
+            self.lbl_mem.setText("Mozer: the size is known after converting…")
         else:
-            self.lbl_mem.setText("Fits. %s bytes left (%.1f s more possible)." % (
-                _fmt_bytes(free - need), (free - need) * 2 / float(rate)))
+            self.lbl_mem.setText("Fits. %s bytes left (%s%.1f s more possible)." % (
+                _fmt_bytes(free - need), about, self._seconds_for(free - need)))
 
         self._update_fades()
 
@@ -779,8 +900,9 @@ class MainWindow(QMainWindow):
         elif not fresh:
             self.lbl_result.setText("Converting…")
         else:
-            snr = "%.1f dB" % r.snr_db if r.snr_db is not None else "–"
-            self.lbl_result.setText("%s samples · %s bytes · %.2f s · noise distance %s" % (
+            snr = "noise distance %.1f dB" % r.snr_db if r.snr_db is not None else \
+                "%.1f:1 compared with 4-bit" % (r.samples / 2.0 / max(1, r.data_bytes))
+            self.lbl_result.setText("%s samples · %s bytes · %.2f s · %s" % (
                 _fmt_bytes(r.samples), _fmt_bytes(r.data_bytes), r.duration, snr))
         can = (self.wav is not None and not too_big and self.wave.s1 > self.wave.s0)
         self.btn_export.setEnabled(can)
@@ -815,13 +937,24 @@ class MainWindow(QMainWindow):
         t = self.theme
         s = self.settings
         w = self.wav
+        m = s.method
+        rate = self._rate()
         acc = t["accent2"]
         h = ["<style>h3{color:%s;margin-top:14px} li{margin-bottom:4px} "
              "td{padding:2px 8px 2px 0}</style>" % acc]
-        h.append("<h3>What WAV2C64 does</h3><p>The C64 has no sample hardware. A trick "
-                 "plays sound anyway: the SID volume register <tt>$D418</tt> has 16 levels. "
-                 "Changing it thousands of times per second turns it into a simple 4-bit "
-                 "D/A converter. WAV2C64 prepares your WAV file for exactly that.</p>")
+        h.append("<h3>What WAV2C64 does</h3><p>The C64 has no sample hardware, but the SID "
+                 "chip can be tricked into playing sound. WAV2C64 prepares your WAV file for "
+                 "one of four methods:</p><ul>"
+                 "<li><b>4-bit $D418</b> – the volume register has 16 levels; changed "
+                 "thousands of times per second it is a 4-bit D/A converter.</li>"
+                 "<li><b>8-bit Mahoney</b> – all 8 bits of $D418 (volume, filter mode, voice 3 "
+                 "off) with three DC voices give 256 analogue levels (Pex Mahoney "
+                 "Tufvesson, 2014).</li>"
+                 "<li><b>8-bit oscillator DAC</b> – voice 3 ramps up for an exact time, its "
+                 "12-bit waveform DAC then holds the value (SounDemoN method).</li>"
+                 "<li><b>Mozer speech</b> – the compression of the famous ESS speech in "
+                 "<i>Impossible Mission</i> and <i>Ghostbusters</i> (Forrest Mozer).</li>"
+                 "</ul>")
         h.append("<h3>Steps for your file</h3><ol>")
         if w is None:
             h.append("<li>Open a WAV file (8/16/24/32 bit or float, any rate, mono or stereo).</li>")
@@ -834,12 +967,18 @@ class MainWindow(QMainWindow):
                 self.wave.s0 / float(w.rate), self.wave.s1 / float(w.rate), sel))
             h.append("<li><b>Resample</b> %d → %d Hz with a band limited filter. Everything "
                      "above %.1f kHz is removed (it would only cause distortion).</li>" % (
-                         w.rate, s.sample_rate, s.sample_rate / 2000.0 * 0.95))
+                         w.rate, round(rate), rate / 2000.0 * 0.95))
             steps = ["remove DC offset"]
             if s.highpass_hz > 0:
                 steps.append("high-pass %d Hz" % s.highpass_hz)
+            if s.lowpass_hz > 0:
+                steps.append("low-pass %d Hz" % min(s.lowpass_hz, 0.45 * rate))
+            if s.presence_db > 0:
+                steps.append("presence +%.1f dB at 2.8 kHz" % s.presence_db)
             if s.normalize:
                 steps.append("normalize")
+            if s.deess:
+                steps.append("de-esser")
             if s.comp_ratio > 1:
                 steps.append("compressor %.1f:1 above %d dB" % (s.comp_ratio, s.comp_threshold_db))
             if s.limiter_db > 0:
@@ -852,43 +991,72 @@ class MainWindow(QMainWindow):
                 steps.append("fade in %.1f s (0 → 100 %%)" % s.fade_in_s)
             if s.fade_out:
                 steps.append("fade out %.1f s (100 → 0 %%)" % s.fade_out_s)
-            h.append("<li><b>Shape the sound:</b> %s. Goal: use all 16 levels, so the "
-                     "4-bit noise stays far below the signal.</li>" % ", ".join(steps))
-            q = "<li><b>Quantize to 4 bit</b> (levels 0–15). Silence lands exactly on level 8 " \
-                "so pauses are really quiet"
-            if s.noise_shaping > 0:
-                q += "; noise shaping %d %% moves the noise to high frequencies" % (s.noise_shaping * 100)
-            if s.dither:
-                q += "; dither on"
-            h.append(q + ".</li>")
+            h.append("<li><b>Shape the sound:</b> %s. Goal: use the whole range, so the "
+                     "noise stays far below the signal.</li>" % ", ".join(steps))
+            if m == "d418":
+                q = "<li><b>Quantize to 4 bit</b> (levels 0–15). Silence lands exactly on " \
+                    "level 8 so pauses are really quiet"
+                if s.noise_shaping > 0:
+                    q += "; noise shaping %d %% moves the noise to high frequencies" % (
+                        s.noise_shaping * 100)
+                if s.dither:
+                    q += "; dither on"
+                h.append(q + ". 2 samples per byte.</li>")
+            elif m in ("mahoney", "oscdac"):
+                h.append("<li><b>Quantize to 8 bit</b> (128 = silence), 1 sample per byte, "
+                         "padded to whole pages. On the C64 a table for the detected SID "
+                         "turns every value into the %s with the nearest real output level "
+                         "(levels measured with the reSIDfp emulation).</li>" % (
+                             "$D418 setting" if m == "mahoney" else "oscillator value"))
+            else:
+                h.append("<li><b>Mozer compression:</b> find the pitch periods (YIN), make "
+                         "each period zero-phase (FFT magnitude only) so it is symmetric, "
+                         "keep %s of it, repeat similar periods up to %d×, store everything as "
+                         "2-bit DPCM (S14001A delta sets). Unvoiced sounds (s, f, t) stay "
+                         "plain DPCM, pauses are only a length.</li>" % (
+                             "a quarter" if s.mozer_quarter else "half", s.mozer_repeat))
             r = self.result
             if r is not None and self.result_key == self._key():
-                h.append("<li><b>Pack</b> 2 samples per byte: %s bytes. Noise distance about "
-                         "%s.</li>" % (_fmt_bytes(r.data_bytes),
-                                       "%.1f dB" % r.snr_db if r.snr_db else "–"))
+                extra = ("noise distance about %.1f dB" % r.snr_db) if r.snr_db else \
+                    "%.1f:1 compared with 4-bit" % (r.samples / 2.0 / max(1, r.data_bytes))
+                h.append("<li><b>Result:</b> %s bytes, %s.</li>" % (_fmt_bytes(r.data_bytes), extra))
             h.append("<li><b>Export:</b> <tt>name.txt</tt> (data as <tt>!byte</tt> lines), "
                      "<tt>name.asm</tt> (player for ACME, includes the .txt) and "
                      "<tt>name.prg</tt> (already assembled - ACME is not needed).</li>")
         h.append("</ol>")
-        timer_pal = 985248 // s.sample_rate - 1
+        timer = 985248 // max(1, int(round(rate)))
+        engine = {
+            "d418": "CIA 2 timer A fires an <b>NMI</b> every %d cycles (PAL) = %d Hz. Each "
+                    "NMI writes the next 4-bit value to <tt>$D418</tt>. On an <b>8580</b> the "
+                    "<b>digi boost</b> is switched on." % (timer, round(rate)),
+            "mahoney": "Three voices give a constant DC level, voices 1+2 run through the "
+                       "filter. An <b>NMI</b> every %d cycles (PAL) writes one of 256 "
+                       "<tt>$D418</tt> settings. The data is translated once for the "
+                       "detected SID (6581 or 8580 table)." % timer,
+            "oscdac": "A <b>cycle exact loop</b> (84 cycles PAL, 87 NTSC) writes 5 SID "
+                      "registers per sample: triangle on, hold, test bit, frequency, ramp. "
+                      "A soft start and end avoid clicks.",
+            "mozer": "The main program <b>decodes the stream while playing</b> into a 256 "
+                     "byte ring buffer; an <b>NMI</b> every %d cycles (PAL) plays one level "
+                     "through <tt>$D418</tt>." % timer,
+        }[m]
         h.append("<h3>What happens on the C64</h3><ul>"
                  "<li>The program detects <b>PAL or NTSC</b> (raster lines) and the <b>SID "
                  "chip</b> (oscillator 3 read-back)%s.</li>"
-                 "<li>On an <b>8580</b> SID it switches on the <b>digi boost</b> - otherwise "
-                 "the new SID is almost silent.</li>"
                  "<li>BASIC and KERNAL ROM are switched off, so the sample can use RAM up to "
-                 "<tt>$CFFF</tt>.</li>"
-                 "<li>CIA 2 timer A fires an <b>NMI</b> every %d cycles (PAL) = exactly %d Hz. "
-                 "Each NMI writes the next 4-bit value to <tt>$D418</tt>.</li>"
+                 "<tt>$CFFF</tt>. The screen is off while playing (exact timing).</li>"
+                 "<li>%s</li>"
                  "<li>Keys: <b>SPACE</b> = play again, <b>Q</b> = quit to BASIC. "
                  "<tt>RUN</tt> works again afterwards.</li></ul>" % (
                      "" if s.machine == 0 and s.sid == 0 else " (or uses your fixed choice)",
-                     timer_pal + 1, s.sample_rate))
-        h.append("<h3>Tips</h3><ul>"
-                 "<li>Listen with <b>▶ C64 4-bit</b> before exporting - it simulates the 16 "
-                 "volume steps.</li>"
-                 "<li>Speech: 6000–8000 Hz is fine. Music: 8000–11025 Hz.</li>"
-                 "<li>Too big? Trim the selection or lower the sample rate.</li>"
+                     engine))
+        h.append("<h3>Tips for speech</h3><ul>"
+                 "<li>Choose the preset <b>Speech (clear voice)</b>.</li>"
+                 "<li>Best quality: <b>8-bit oscillator DAC</b> or <b>8-bit Mahoney</b> "
+                 "(real C64 or a good SID emulation such as reSID / reSIDfp in VICE).</li>"
+                 "<li>Longest speech: <b>Mozer</b>, then <b>4-bit</b>.</li>"
+                 "<li>Listen with <b>▶ C64 sound</b> before exporting - it simulates the "
+                 "real output levels of the chosen method.</li>"
                  "<li>Load the PRG in VICE or on a real C64: <tt>LOAD\"NAME\",8</tt> and "
                  "<tt>RUN</tt>.</li></ul>")
         self.info.setHtml("".join(h))

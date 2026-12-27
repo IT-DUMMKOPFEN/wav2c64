@@ -29,7 +29,7 @@ class WaveformView(QWidget):
         self.rate = 1
         self.v0 = self.v1 = 0
         self.s0 = self.s1 = 0
-        self.overlay = None           # (nibbles, rate) of the converted signal
+        self.overlay = None           # (levels -1..1, rate) of the converted signal
         self.show_overlay = True
         self.fades = (0, 0)           # fade in / fade out length in frames
         self.playhead = None          # frame or None
@@ -69,8 +69,9 @@ class WaveformView(QWidget):
                 self.selectionChanged.emit(s0, s1)
             self.update()
 
-    def set_overlay(self, nibbles, rate):
-        self.overlay = None if nibbles is None else (nibbles, rate)
+    def set_overlay(self, levels, rate):
+        """levels: simulated C64 output (-1..1) at *rate*."""
+        self.overlay = None if levels is None else (np.asarray(levels, np.float32), rate)
         self.update()
 
     def set_fades(self, fade_in, fade_out):
@@ -279,7 +280,7 @@ class WaveformView(QWidget):
         count = i1 - i0
         pen = QPen(color, 2.0)
         p.setPen(pen)
-        levels = (nib[i0:i1].astype(np.float32) - 7.5) / 7.5
+        levels = nib[i0:i1]
         if count > 2 * w:
             # too dense for steps: draw min/max per pixel, half transparent
             c = QColor(color)

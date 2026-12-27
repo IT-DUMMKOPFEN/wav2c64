@@ -23,9 +23,9 @@ DAY = {
     "dim_alpha": 120,
     "overlay": "#c46c71",
     "playhead": "#d0472f",
-    "ok": "#3f9a3a",
-    "warn": "#c49a1f",
-    "bad": "#c43c3c",
+    "ok": "#9ad694",          # light, so the dark bar text stays readable
+    "warn": "#ecd27a",
+    "bad": "#f0a3a3",
 }
 
 NIGHT = {
@@ -47,9 +47,9 @@ NIGHT = {
     "dim_alpha": 140,
     "overlay": "#a9ff9f",     # C64 light green
     "playhead": "#edf171",    # C64 yellow
-    "ok": "#a9ff9f",
-    "warn": "#edf171",
-    "bad": "#ff8a8a",
+    "ok": "#3d8f37",          # dark, so the white bar text stays readable
+    "warn": "#9a8a1c",
+    "bad": "#b03a3a",
 }
 
 
